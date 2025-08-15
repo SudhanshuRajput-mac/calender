@@ -1,0 +1,905 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Label } from "@/components/ui/label";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "@/components/ui/dialog";
+import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { Select, SelectTrigger, SelectContent, SelectItem, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuLabel } from "@/components/ui/dropdown-menu";
+import { Badge } from "@/components/ui/badge";
+import { Sheet, SheetTrigger, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { Calendar as CalendarIcon, Bell, BellDot, CheckCircle2, Clock, Download, FileDown, FileUp, Moon, Plus, Repeat, Settings, Sun, Trash2, Upload, X, TimerReset, ListChecks, BarChart3 } from "lucide-react";
+import dayjs from "dayjs";
+import isSameOrAfter from "dayjs/plugin/isSameOrAfter";
+import isSameOrBefore from "dayjs/plugin/isSameOrBefore";
+import weekday from "dayjs/plugin/weekday";
+import isoWeek from "dayjs/plugin/isoWeek";
+import localizedFormat from "dayjs/plugin/localizedFormat";
+import { LineChart, Line, CartesianGrid, XAxis, YAxis, Tooltip as RTooltip, ResponsiveContainer } from "recharts";
+
+dayjs.extend(isSameOrAfter);
+dayjs.extend(isSameOrBefore);
+dayjs.extend(weekday);
+dayjs.extend(isoWeek);
+dayjs.extend(localizedFormat);
+
+// ---- Utilities ----
+const uid = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
+
+function useLocalStorage(key, initialValue) {
+  const [value, setValue] = useState(() => {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : initialValue;
+    } catch {
+      return initialValue;
+    }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
+  }, [key, value]);
+  return [value, setValue];
+}
+
+// Encode uploaded audio file to base64 for persistence
+async function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+// Default categories
+const DEFAULT_CATEGORIES = [
+  { key: "work", name: "Work", color: "#3b82f6" },
+  { key: "personal", name: "Personal", color: "#ef4444" },
+  { key: "fitness", name: "Fitness", color: "#22c55e" },
+  { key: "study", name: "Study", color: "#a855f7" },
+];
+
+const PRIORITIES = ["Low", "Medium", "High"];
+const RECURRENCE = [
+  { key: "none", label: "Does not repeat" },
+  { key: "daily", label: "Daily" },
+  { key: "weekly", label: "Weekly" },
+  { key: "monthly", label: "Monthly" },
+];
+
+// ---- Main App ----
+export default function CalendarTasksApp() {
+  const [themeDark, setThemeDark] = useLocalStorage("cta_theme_dark", false);
+  useEffect(() => {
+    const root = document.documentElement;
+    if (themeDark) root.classList.add("dark"); else root.classList.remove("dark");
+  }, [themeDark]);
+
+  const [view, setView] = useLocalStorage("cta_view", "month"); // day | week | month
+  const [currentDate, setCurrentDate] = useLocalStorage("cta_current_date", dayjs().startOf("day").toISOString());
+  const current = useMemo(() => dayjs(currentDate), [currentDate]);
+
+  const [categories, setCategories] = useLocalStorage("cta_categories", DEFAULT_CATEGORIES);
+
+  const [tasks, setTasks] = useLocalStorage("cta_tasks", []);
+  // Task shape: {id, title, description, date (ISO), startTime:"HH:mm", endTime:"HH:mm", priority, recurrence, categoryKey, color, notes, completedDates: string[], alertedDates: string[]}
+
+  const [alarmConfig, setAlarmConfig] = useLocalStorage("cta_alarm_cfg", {
+    sound: "chime", // chime | beep | bell | custom
+    volume: 0.8,
+    customDataUrl: "",
+    snoozeMinutes: 10,
+  });
+
+  const [showTaskModalForDate, setShowTaskModalForDate] = useState(null); // ISO date string (YYYY-MM-DD)
+  const [editingTask, setEditingTask] = useState(null);
+  const [alarm, setAlarm] = useState(null); // {task, dateStr}
+
+  // ---- Derived helpers ----
+  const occurrencesByDate = useMemo(() => buildOccurrencesMap(tasks), [tasks]);
+  const todayKey = dayjs().format("YYYY-MM-DD");
+
+  // ---- Alarm scheduler ----
+  useEffect(() => {
+    const interval = setInterval(() => {
+      const now = dayjs();
+      const dateKey = now.format("YYYY-MM-DD");
+      const timeNow = now.format("HH:mm");
+
+      const occs = occurrencesByDate[dateKey] || [];
+      for (const occ of occs) {
+        // Fire at endTime if not completed and not alerted
+        const alreadyCompleted = (occ.task.completedDates || []).includes(dateKey);
+        const alreadyAlerted = (occ.task.alertedDates || []).includes(dateKey);
+        if (!alreadyCompleted && !alreadyAlerted && timeNow >= occ.task.endTime) {
+          setAlarm({ task: occ.task, dateStr: dateKey });
+          // mark alerted to avoid retrigger
+          setTasks(prev => prev.map(t => t.id === occ.task.id ? { ...t, alertedDates: [...new Set([...(t.alertedDates||[]), dateKey])] } : t));
+          break;
+        }
+      }
+    }, 15000); // check every 15s
+    return () => clearInterval(interval);
+  }, [occurrencesByDate, setTasks]);
+
+  // ---- Export / Import ----
+  function exportJSON() {
+    const blob = new Blob([JSON.stringify({ tasks, categories, alarmConfig }, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `calendar_tasks_${dayjs().format("YYYYMMDD_HHmm")} .json`;
+    a.click(); URL.revokeObjectURL(url);
+  }
+
+  function toCSV() {
+    const header = ["id","title","description","date","startTime","endTime","priority","recurrence","categoryKey","color","notes","completedDates"].join(",");
+    const rows = tasks.map(t => [t.id, csvEsc(t.title), csvEsc(t.description), t.date, t.startTime, t.endTime, t.priority, t.recurrence, t.categoryKey, t.color, csvEsc(t.notes||""), (t.completedDates||[]).join("|")].join(","));
+    return [header, ...rows].join("\n");
+  }
+  function exportCSV() {
+    const blob = new Blob([toCSV()], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `calendar_tasks_${dayjs().format("YYYYMMDD_HHmm")} .csv`;
+    a.click(); URL.revokeObjectURL(url);
+  }
+  function csvEsc(s){ if(s==null) return ""; const needs = /[",\n]/.test(s); const val = String(s).replace(/"/g,'""'); return needs ? `"${val}"` : val; }
+
+  async function importJSON(file) {
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+      if (data.tasks) setTasks(data.tasks);
+      if (data.categories) setCategories(data.categories);
+      if (data.alarmConfig) setAlarmConfig(data.alarmConfig);
+    } catch (e) {
+      alert("Invalid JSON file");
+    }
+  }
+
+  async function importCSV(file) {
+    try {
+      const text = await file.text();
+      const lines = text.split(/\r?\n/).filter(Boolean);
+      const [header, ...rows] = lines;
+      const cols = header.split(",");
+      const items = rows.map(r => parseCSVRow(r, cols));
+      setTasks(items);
+    } catch (e) { alert("Invalid CSV"); }
+  }
+
+  function parseCSVRow(row, cols){
+    // Simple CSV parse for our generated data
+    let i = 0, inQuote = false, cur = '', out = [];
+    while (i < row.length) {
+      const ch = row[i];
+      if (inQuote) {
+        if (ch === '"') {
+          if (row[i+1] === '"') { cur += '"'; i+=2; continue; } else { inQuote = false; i++; continue; }
+        } else { cur += ch; i++; continue; }
+      } else {
+        if (ch === '"') { inQuote = true; i++; continue; }
+        if (ch === ',') { out.push(cur); cur = ''; i++; continue; }
+        cur += ch; i++; continue;
+      }
+    }
+    out.push(cur);
+    const obj = {};
+    cols.forEach((c, idx) => obj[c] = out[idx]);
+    obj.completedDates = obj.completedDates ? obj.completedDates.split("|").filter(Boolean) : [];
+    return obj;
+  }
+
+  // ---- Stats ----
+  const statsData = useMemo(() => {
+    const days = 30;
+    const arr = [];
+    for (let d = days - 1; d >= 0; d--) {
+      const date = dayjs().subtract(d, 'day');
+      const key = date.format('YYYY-MM-DD');
+      const occs = occurrencesByDate[key] || [];
+      const total = occs.length;
+      const completed = occs.filter(o => (o.task.completedDates||[]).includes(key)).length;
+      const pct = total === 0 ? 0 : Math.round((completed/total)*100);
+      arr.push({ date: date.format('MMM D'), pct, total, completed });
+    }
+    return arr;
+  }, [occurrencesByDate, tasks]);
+
+  const todayOccs = occurrencesByDate[todayKey] || [];
+  const todayCompleted = todayOccs.filter(o => (o.task.completedDates||[]).includes(todayKey)).length;
+  const todayPct = todayOccs.length === 0 ? 0 : Math.round((todayCompleted / todayOccs.length) * 100);
+
+  // ---- Render ----
+  return (
+    <div className="min-h-screen bg-background text-foreground p-3 md:p-6">
+      <div className="max-w-7xl mx-auto space-y-4">
+        <Header themeDark={themeDark} setThemeDark={setThemeDark} onExportJSON={exportJSON} onExportCSV={exportCSV} onImportJSON={importJSON} onImportCSV={importCSV} alarmConfig={alarmConfig} setAlarmConfig={setAlarmConfig} />
+
+        <div className="grid lg:grid-cols-3 gap-4">
+          <Card className="lg:col-span-2">
+            <CardHeader className="flex flex-row items-center justify-between">
+              <CardTitle className="flex items-center gap-2"><CalendarIcon className="h-5 w-5"/> Calendar</CardTitle>
+              <div className="flex items-center gap-2">
+                <Tabs value={view} onValueChange={setView} className="w-full">
+                  <TabsList>
+                    <TabsTrigger value="day">Day</TabsTrigger>
+                    <TabsTrigger value="week">Week</TabsTrigger>
+                    <TabsTrigger value="month">Month</TabsTrigger>
+                  </TabsList>
+                </Tabs>
+                <div className="flex items-center gap-2">
+                  <Button variant="outline" size="icon" onClick={()=>setCurrentDate(dayjs(current).subtract(1, view as any).toISOString())}><span className="sr-only">Prev</span>◀</Button>
+                  <Button variant="outline" onClick={()=>setCurrentDate(dayjs().startOf('day').toISOString())}>Today</Button>
+                  <Button variant="outline" size="icon" onClick={()=>setCurrentDate(dayjs(current).add(1, view as any).toISOString())}><span className="sr-only">Next</span>▶</Button>
+                </div>
+              </div>
+            </CardHeader>
+            <CardContent>
+              {view === 'month' && (
+                <MonthView
+                  date={current}
+                  occurrencesByDate={occurrencesByDate}
+                  onClickDate={(key)=>setShowTaskModalForDate(key)}
+                  onEditTask={(task)=>{ setEditingTask(task); setShowTaskModalForDate(task.date?.slice(0,10)); }}
+                  categories={categories}
+                />
+              )}
+              {view === 'week' && (
+                <WeekView
+                  date={current}
+                  occurrencesByDate={occurrencesByDate}
+                  onClickDate={(key)=>setShowTaskModalForDate(key)}
+                  onEditTask={(task)=>{ setEditingTask(task); setShowTaskModalForDate(task.date?.slice(0,10)); }}
+                  categories={categories}
+                />
+              )}
+              {view === 'day' && (
+                <DayView
+                  date={current}
+                  occurrencesByDate={occurrencesByDate}
+                  onClickDate={(key)=>setShowTaskModalForDate(key)}
+                  onEditTask={(task)=>{ setEditingTask(task); setShowTaskModalForDate(task.date?.slice(0,10)); }}
+                  onToggleComplete={(task, key)=>{
+                    toggleComplete(task, key, setTasks);
+                  }}
+                  categories={categories}
+                />
+              )}
+            </CardContent>
+          </Card>
+
+          <div className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2"><ListChecks className="h-5 w-5"/> Today's Progress</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-2">
+                <div className="text-sm text-muted-foreground">You've completed</div>
+                <div className="text-3xl font-semibold">{todayPct}%</div>
+                <div className="text-sm">{todayCompleted} of {todayOccs.length} tasks</div>
+                <div className="h-2 w-full bg-muted rounded-full overflow-hidden">
+                  <div className="h-full bg-primary" style={{ width: `${todayPct}%` }} />
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2"><BarChart3 className="h-5 w-5"/> 30-day Trend</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="h-48">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={statsData} margin={{ top: 10, right: 20, bottom: 0, left: -10 }}>
+                      <CartesianGrid strokeDasharray="3 3" />
+                      <XAxis dataKey="date" interval={4} tick={{ fontSize: 12 }} />
+                      <YAxis domain={[0, 100]} tickFormatter={(v)=>`${v}%`} tick={{ fontSize: 12 }} />
+                      <RTooltip formatter={(v)=>`${v}%`} />
+                      <Line type="monotone" dataKey="pct" dot={false} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              </CardContent>
+            </Card>
+
+            <QuickAdd onClick={(key)=>setShowTaskModalForDate(key)} />
+          </div>
+        </div>
+
+        <TasksList
+          occurrencesByDate={occurrencesByDate}
+          onToggleComplete={(task, key)=>toggleComplete(task, key, setTasks)}
+          categories={categories}
+          onEdit={(task)=>{ setEditingTask(task); setShowTaskModalForDate(task.date?.slice(0,10)); }}
+          onDelete={(task)=> setTasks(prev => prev.filter(t => t.id !== task.id)) }
+        />
+      </div>
+
+      {/* Add/Edit Task Modal */}
+      <TaskModal
+        open={!!showTaskModalForDate}
+        dateKey={showTaskModalForDate}
+        onOpenChange={(v)=>{ if(!v){ setShowTaskModalForDate(null); setEditingTask(null);} }}
+        onSave={(t)=>{
+          if (editingTask) {
+            setTasks(prev => prev.map(p => p.id === editingTask.id ? { ...editingTask, ...t } : p));
+          } else {
+            setTasks(prev => [{ id: uid(), alertedDates: [], completedDates: [], ...t }, ...prev]);
+          }
+          setShowTaskModalForDate(null);
+          setEditingTask(null);
+        }}
+        categories={categories}
+        setCategories={setCategories}
+        editingTask={editingTask}
+      />
+
+      {/* Alarm Overlay */}
+      {alarm && (
+        <Dialog open={true}>
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2"><BellDot className="h-5 w-5"/> Task Due</DialogTitle>
+            </DialogHeader>
+            <div className="space-y-2">
+              <div className="font-medium">{alarm.task.title}</div>
+              <div className="text-sm text-muted-foreground">Planned completion: {alarm.task.endTime}</div>
+              <div className="text-sm">{alarm.task.description}</div>
+            </div>
+            <AlarmPlayer alarmConfig={alarmConfig} />
+            <DialogFooter className="justify-between">
+              <div className="flex gap-2">
+                <Button variant="secondary" onClick={()=>{
+                  // Snooze
+                  const mins = alarmConfig.snoozeMinutes || 10;
+                  const newTime = dayjs().add(mins, 'minute').format('HH:mm');
+                  setTasks(prev => prev.map(t => t.id === alarm.task.id ? { ...t, endTime: newTime, alertedDates: (t.alertedDates||[]).filter(x => x !== alarm.dateStr) } : t));
+                  setAlarm(null);
+                }}><TimerReset className="h-4 w-4 mr-1"/> Snooze</Button>
+                <Button variant="outline" onClick={()=>{
+                  // Dismiss (keep task)
+                  setAlarm(null);
+                }}><X className="h-4 w-4 mr-1"/> Dismiss</Button>
+              </div>
+              <Button onClick={()=>{
+                toggleComplete(alarm.task, alarm.dateStr, setTasks);
+                setAlarm(null);
+              }}><CheckCircle2 className="h-4 w-4 mr-1"/> Mark Completed</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+    </div>
+  );
+}
+
+function Header({ themeDark, setThemeDark, onExportJSON, onExportCSV, onImportJSON, onImportCSV, alarmConfig, setAlarmConfig }){
+  const fileJSON = useRef(null);
+  const fileCSV = useRef(null);
+  return (
+    <div className="flex flex-col md:flex-row gap-3 items-start md:items-center justify-between">
+      <div className="flex items-center gap-3">
+        <div className="text-2xl font-semibold">CalendaRx</div>
+        <Badge variant="secondary">Local-first</Badge>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Dialog>
+          <DialogTrigger asChild>
+            <Button variant="outline"><Settings className="h-4 w-4 mr-2"/> Settings</Button>
+          </DialogTrigger>
+          <DialogContent className="sm:max-w-lg">
+            <DialogHeader>
+              <DialogTitle>Preferences</DialogTitle>
+            </DialogHeader>
+            <div className="space-y-6">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2"><Sun className="h-4 w-4"/><span>Light</span></div>
+                <Switch checked={themeDark} onCheckedChange={setThemeDark} />
+                <div className="flex items-center gap-2"><Moon className="h-4 w-4"/><span>Dark</span></div>
+              </div>
+
+              <div className="space-y-3">
+                <div className="font-medium flex items-center gap-2"><Bell className="h-4 w-4"/> Alarm & Reminder</div>
+                <div className="grid md:grid-cols-2 gap-3">
+                  <div>
+                    <Label>Sound</Label>
+                    <Select value={alarmConfig.sound} onValueChange={(v)=>setAlarmConfig({ ...alarmConfig, sound: v })}>
+                      <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="chime">Chime (generated)</SelectItem>
+                        <SelectItem value="beep">Beep (generated)</SelectItem>
+                        <SelectItem value="bell">Bell (generated)</SelectItem>
+                        <SelectItem value="custom">Custom MP3</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div>
+                    <Label>Volume</Label>
+                    <Input type="range" min={0} max={1} step={0.01} value={alarmConfig.volume} onChange={(e)=>setAlarmConfig({ ...alarmConfig, volume: Number(e.target.value) })} />
+                    <div className="text-xs text-muted-foreground">{Math.round(alarmConfig.volume*100)}%</div>
+                  </div>
+                  {alarmConfig.sound === 'custom' && (
+                    <div className="md:col-span-2 space-y-2">
+                      <Label>Upload MP3</Label>
+                      <Input type="file" accept="audio/mpeg" onChange={async (e)=>{
+                        const file = e.target.files?.[0]; if(!file) return;
+                        const dataUrl = await fileToBase64(file);
+                        setAlarmConfig({ ...alarmConfig, customDataUrl: dataUrl });
+                      }} />
+                      <div className="text-xs text-muted-foreground">Your audio is stored locally in your browser.</div>
+                    </div>
+                  )}
+                  <div>
+                    <Label>Default Snooze (minutes)</Label>
+                    <Input type="number" min={1} max={60} value={alarmConfig.snoozeMinutes} onChange={(e)=>setAlarmConfig({ ...alarmConfig, snoozeMinutes: Number(e.target.value||10) })} />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <div className="font-medium flex items-center gap-2"><FileDown className="h-4 w-4"/> Export / Import</div>
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="outline" onClick={onExportJSON}><Download className="h-4 w-4 mr-2"/> Export JSON</Button>
+                  <Button variant="outline" onClick={onExportCSV}><Download className="h-4 w-4 mr-2"/> Export CSV</Button>
+
+                  <input ref={fileJSON} type="file" accept="application/json" className="hidden" onChange={(e)=>{ const f=e.target.files?.[0]; if(f) onImportJSON(f); }} />
+                  <Button variant="outline" onClick={()=>fileJSON.current?.click()}><FileUp className="h-4 w-4 mr-2"/> Import JSON</Button>
+
+                  <input ref={fileCSV} type="file" accept=".csv,text/csv" className="hidden" onChange={(e)=>{ const f=e.target.files?.[0]; if(f) importCSV(f); }} />
+                  <Button variant="outline" onClick={()=>fileCSV.current?.click()}><FileUp className="h-4 w-4 mr-2"/> Import CSV</Button>
+                </div>
+                <div className="text-xs text-muted-foreground">All data is stored locally with optional manual export/import.</div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="font-medium">Cloud Sync (optional)</div>
+                <div className="text-sm text-muted-foreground">This demo is local-first. Hook up your own backend (e.g., Firebase) by sending <code>tasks</code> to your API on change.</div>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
+
+        <Button variant="default" className="gap-2" onClick={()=>window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' })}><BarChart3 className="h-4 w-4"/> Stats</Button>
+
+        <Button variant="outline" className="gap-2" onClick={()=>{
+          const key = dayjs().format('YYYY-MM-DD');
+          const el = document.getElementById(`day-${key}`);
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }}><Clock className="h-4 w-4"/> Today</Button>
+      </div>
+    </div>
+  );
+}
+
+function QuickAdd({ onClick }){
+  const key = dayjs().format('YYYY-MM-DD');
+  return (
+    <Card>
+      <CardContent className="p-4">
+        <Button className="w-full" onClick={()=>onClick(key)}><Plus className="h-4 w-4 mr-2"/> Quick add task for today</Button>
+      </CardContent>
+    </Card>
+  );
+}
+
+function MonthView({ date, occurrencesByDate, onClickDate, onEditTask, categories }){
+  const start = date.startOf('month').weekday(0);
+  const end = date.endOf('month').weekday(6);
+  const days = [];
+  let cursor = start;
+  while (cursor.isSameOrBefore(end)) {
+    const key = cursor.format('YYYY-MM-DD');
+    const occs = (occurrencesByDate[key]||[]).slice(0,3);
+    days.push(
+      <div key={key} className="border rounded-lg p-2 h-32 flex flex-col gap-1 hover:bg-accent transition" onClick={()=>onClickDate(key)}>
+        <div className="text-xs font-medium flex items-center justify-between">
+          <span className={cursor.month()!==date.month()?"text-muted-foreground":""}>{cursor.date()}</span>
+          <span className="text-[10px] text-muted-foreground">{(occurrencesByDate[key]||[]).length} tasks</span>
+        </div>
+        <div className="flex-1 space-y-1 overflow-auto">
+          {occs.map((o)=> (
+            <div key={o.task.id} className="text-xs truncate px-2 py-1 rounded" style={{ backgroundColor: hexToRgba(categoryColor(o.task, categories), 0.15), borderLeft: `3px solid ${categoryColor(o.task, categories)}` }} onClick={(e)=>{ e.stopPropagation(); onEditTask(o.task); }}>
+              {o.task.title}
+            </div>
+          ))}
+        </div>
+        <Button variant="ghost" size="sm" className="mt-auto text-xs justify-start"><Plus className="h-3 w-3 mr-1"/> Add</Button>
+      </div>
+    );
+    cursor = cursor.add(1,'day');
+  }
+  return (
+    <div className="space-y-2">
+      <div className="grid grid-cols-7 text-center text-xs text-muted-foreground">
+        {["Sun","Mon","Tue","Wed","Thu","Fri","Sat"].map(d => <div key={d} className="py-1">{d}</div>)}
+      </div>
+      <div className="grid grid-cols-7 gap-2">
+        {days}
+      </div>
+    </div>
+  );
+}
+
+function WeekView({ date, occurrencesByDate, onClickDate, onEditTask, categories }){
+  const start = date.startOf('week');
+  const days = new Array(7).fill(0).map((_,i)=>start.add(i,'day'));
+  return (
+    <div className="grid grid-cols-7 gap-2">
+      {days.map(d => {
+        const key = d.format('YYYY-MM-DD');
+        const occs = occurrencesByDate[key]||[];
+        return (
+          <div key={key} className="border rounded-lg p-2 min-h-[220px] flex flex-col" onClick={()=>onClickDate(key)}>
+            <div className="text-sm font-medium flex items-center justify-between">
+              <span>{d.format('ddd D')}</span>
+              <Badge variant="outline">{occs.length}</Badge>
+            </div>
+            <div className="mt-2 space-y-2 flex-1 overflow-auto">
+              {occs.map(o => (
+                <div key={o.task.id} className="text-xs border rounded p-2 hover:bg-accent" onClick={(e)=>{ e.stopPropagation(); onEditTask(o.task); }}>
+                  <div className="flex items-center justify-between">
+                    <div className="font-medium truncate" title={o.task.title}>{o.task.title}</div>
+                    <div className="text-[10px] text-muted-foreground">{o.task.startTime} - {o.task.endTime}</div>
+                  </div>
+                  <div className="flex items-center gap-1 mt-1">
+                    <span className="w-2 h-2 rounded-full" style={{ backgroundColor: categoryColor(o.task, categories) }} />
+                    <Badge variant="secondary" className="text-[10px]">{o.task.priority}</Badge>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <Button variant="ghost" size="sm" className="mt-auto text-xs justify-start"><Plus className="h-3 w-3 mr-1"/> Add</Button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function DayView({ date, occurrencesByDate, onClickDate, onEditTask, onToggleComplete, categories }){
+  const key = date.format('YYYY-MM-DD');
+  const occs = occurrencesByDate[key]||[];
+  return (
+    <div id={`day-${key}`} className="space-y-2">
+      <div className="flex items-center justify-between">
+        <div className="text-lg font-semibold">{date.format('dddd, MMM D')}</div>
+        <Button onClick={()=>onClickDate(key)} className="gap-2"><Plus className="h-4 w-4"/> Add Task</Button>
+      </div>
+      <div className="space-y-2">
+        {occs.length===0 && <div className="text-sm text-muted-foreground">No tasks yet. Click "Add Task" to get started.</div>}
+        {occs.map(o => {
+          const completed = (o.task.completedDates||[]).includes(key);
+          return (
+            <div key={o.task.id} className="border rounded-lg p-3 flex items-start gap-3">
+              <div className="pt-1"><input type="checkbox" checked={completed} onChange={()=>onToggleComplete(o.task, key)} /></div>
+              <div className="flex-1">
+                <div className="flex items-center justify-between">
+                  <div className="font-medium flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full" style={{ backgroundColor: categoryColor(o.task, categories) }} />
+                    {o.task.title}
+                    <Badge variant="secondary">{o.task.priority}</Badge>
+                  </div>
+                  <div className="text-sm text-muted-foreground">{o.task.startTime} - {o.task.endTime}</div>
+                </div>
+                {o.task.description && <div className="text-sm mt-1">{o.task.description}</div>}
+                {o.task.notes && <div className="text-xs mt-2 p-2 rounded bg-muted">{o.task.notes}</div>}
+                <div className="flex gap-2 mt-2">
+                  <Button size="sm" variant="outline" onClick={()=>onEditTask(o.task)}>Edit</Button>
+                  <Button size="sm" variant="ghost" onClick={()=>onToggleComplete(o.task, key)}>{completed?"Mark Incomplete":"Mark Complete"}</Button>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function TasksList({ occurrencesByDate, onToggleComplete, categories, onEdit, onDelete }){
+  const flat = useMemo(()=>{
+    const arr = [];
+    Object.keys(occurrencesByDate).forEach(key => {
+      (occurrencesByDate[key]||[]).forEach(occ => arr.push({ key, task: occ.task }));
+    });
+    // unique by task id for list view
+    const seen = new Set();
+    return arr.filter(x => { if(seen.has(x.task.id)) return false; seen.add(x.task.id); return true; });
+  }, [occurrencesByDate]);
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>All Tasks</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-3">
+          {flat.map(({ task }) => (
+            <div key={task.id} className="border rounded-lg p-3 space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="font-medium flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-full" style={{ backgroundColor: categoryColor(task, categories) }} />
+                  <span className="truncate" title={task.title}>{task.title}</span>
+                </div>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="icon" variant="ghost">⋮</Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuLabel>Actions</DropdownMenuLabel>
+                    <DropdownMenuItem onClick={()=>onEdit(task)}>Edit</DropdownMenuItem>
+                    <DropdownMenuItem onClick={()=>onDelete(task)} className="text-red-600"><Trash2 className="h-4 w-4 mr-2"/> Delete</DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+              <div className="text-xs text-muted-foreground">Starts: {task.startTime} • Due: {task.endTime}</div>
+              <div className="flex flex-wrap gap-1 text-xs">
+                <Badge variant="secondary">{task.priority}</Badge>
+                <Badge variant="outline">{RECURRENCE.find(r=>r.key===task.recurrence)?.label}</Badge>
+              </div>
+              {task.notes && <div className="text-xs p-2 bg-muted rounded">{task.notes}</div>}
+              {/* Overall completion for recurring */}
+              <TaskOverallCompletion task={task} />
+            </div>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function TaskOverallCompletion({ task }){
+  const info = useMemo(()=>{
+    // Compute completion across a 60-day window for recurring tasks as a proxy
+    const from = dayjs().subtract(30,'day');
+    const to = dayjs().add(30,'day');
+    const occs = expandTaskOccurrences(task, from, to);
+    const total = occs.length;
+    const completed = occs.filter(k => (task.completedDates||[]).includes(k)).length;
+    const pct = total===0? 0 : Math.round(completed/total*100);
+    return { total, completed, pct };
+  }, [task]);
+  if (task.recurrence === 'none') return null;
+  return (
+    <div className="space-y-1">
+      <div className="text-xs">Overall completion: {info.pct}% ({info.completed}/{info.total})</div>
+      <div className="h-1.5 bg-muted rounded">
+        <div className="h-full bg-primary rounded" style={{ width: `${info.pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function TaskModal({ open, onOpenChange, onSave, dateKey, categories, setCategories, editingTask }){
+  const [form, setForm] = useState(()=> editingTask ? editingTask : {
+    title: "",
+    description: "",
+    date: dayjs(dateKey || dayjs()).toISOString(),
+    startTime: "09:00",
+    endTime: "10:00",
+    priority: "Medium",
+    recurrence: "none",
+    categoryKey: categories[0]?.key || "work",
+    color: categories[0]?.color || "#3b82f6",
+    notes: "",
+  });
+
+  useEffect(()=>{ if (editingTask) setForm(editingTask); else if (dateKey) setForm(prev => ({ ...prev, date: dayjs(dateKey).toISOString() })); }, [editingTask, dateKey]);
+
+  function save(){
+    if(!form.title) { alert("Please enter a task name"); return; }
+    if(form.startTime > form.endTime){ alert("Start time must be before end time"); return; }
+    onSave(form);
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2"><Plus className="h-5 w-5"/> {editingTask?"Edit Task":"Add Task"}</DialogTitle>
+        </DialogHeader>
+        <div className="grid gap-3">
+          <div className="grid md:grid-cols-2 gap-3">
+            <div>
+              <Label>Task name</Label>
+              <Input value={form.title} onChange={e=>setForm({ ...form, title: e.target.value })} placeholder="e.g., Write report" />
+            </div>
+            <div>
+              <Label>Priority</Label>
+              <Select value={form.priority} onValueChange={(v)=>setForm({ ...form, priority: v })}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {PRIORITIES.map(p => <SelectItem key={p} value={p}>{p}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <div>
+            <Label>Description</Label>
+            <Textarea value={form.description} onChange={e=>setForm({ ...form, description: e.target.value })} rows={3} />
+          </div>
+
+          <div className="grid md:grid-cols-3 gap-3">
+            <div>
+              <Label>Date</Label>
+              <Input type="date" value={dayjs(form.date).format('YYYY-MM-DD')} onChange={e=>setForm({ ...form, date: dayjs(e.target.value).toISOString() })} />
+            </div>
+            <div>
+              <Label>Start</Label>
+              <Input type="time" value={form.startTime} onChange={e=>setForm({ ...form, startTime: e.target.value })} />
+            </div>
+            <div>
+              <Label>Expected completion</Label>
+              <Input type="time" value={form.endTime} onChange={e=>setForm({ ...form, endTime: e.target.value })} />
+            </div>
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-3">
+            <div>
+              <Label>Repeat</Label>
+              <Select value={form.recurrence} onValueChange={(v)=>setForm({ ...form, recurrence: v })}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {RECURRENCE.map(r => <SelectItem key={r.key} value={r.key}>{r.label}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+            <div>
+              <Label>Category</Label>
+              <Select value={form.categoryKey} onValueChange={(v)=>{
+                const cat = (categories||[]).find(c => c.key===v);
+                setForm({ ...form, categoryKey: v, color: cat?.color || form.color });
+              }}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {categories.map(c => <SelectItem key={c.key} value={c.key}><div className="flex items-center gap-2"><span className="w-3 h-3 rounded-full" style={{ backgroundColor: c.color }}></span>{c.name}</div></SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <div>
+            <Label>Notes</Label>
+            <Textarea value={form.notes} onChange={e=>setForm({ ...form, notes: e.target.value })} rows={3} placeholder="Add any extra details" />
+          </div>
+
+          <CategoryManager categories={categories} setCategories={setCategories} />
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" onClick={()=>onOpenChange(false)}>Cancel</Button>
+          <Button onClick={save}>{editingTask?"Save Changes":"Create Task"}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function CategoryManager({ categories, setCategories }){
+  const [name, setName] = useState("");
+  const [color, setColor] = useState("#0ea5e9");
+  return (
+    <div className="rounded-lg border p-3 space-y-2">
+      <div className="font-medium flex items-center gap-2"><PaletteDot/> Categories</div>
+      <div className="flex flex-wrap gap-2">
+        {categories.map(c => (
+          <div key={c.key} className="flex items-center gap-2 border rounded px-2 py-1">
+            <span className="w-3 h-3 rounded-full" style={{ backgroundColor: c.color }}></span>
+            <span className="text-sm">{c.name}</span>
+          </div>
+        ))}
+      </div>
+      <div className="grid md:grid-cols-3 gap-2">
+        <Input placeholder="New category" value={name} onChange={e=>setName(e.target.value)} />
+        <Input type="color" value={color} onChange={e=>setColor(e.target.value)} />
+        <Button onClick={()=>{ if(!name) return; const key = name.toLowerCase().replace(/\s+/g,'-'); setCategories([...categories, { key, name, color }]); setName(""); }}><Plus className="h-4 w-4 mr-1"/> Add</Button>
+      </div>
+    </div>
+  );
+}
+
+function AlarmPlayer({ alarmConfig }){
+  const audioRef = useRef(null);
+  useEffect(()=>{
+    if (alarmConfig.sound === 'custom' && alarmConfig.customDataUrl) {
+      const a = new Audio(alarmConfig.customDataUrl);
+      a.volume = alarmConfig.volume ?? 0.8;
+      a.play();
+      audioRef.current = a;
+      return () => { a.pause(); };
+    } else {
+      // Generate tones via Web Audio API
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const gain = ctx.createGain();
+      gain.gain.value = alarmConfig.volume ?? 0.8;
+      gain.connect(ctx.destination);
+
+      let osc;
+      const pattern = alarmConfig.sound || 'chime';
+      let notes = [];
+      if (pattern === 'beep') notes = [800,800,800,800,800];
+      else if (pattern === 'bell') notes = [600,500,400];
+      else notes = [523,659,783]; // chime C5-E5-G5
+
+      let i = 0;
+      function playNext(){
+        if (i>=notes.length){ ctx.close(); return; }
+        osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.value = notes[i++];
+        osc.connect(gain);
+        osc.start();
+        setTimeout(()=>{ osc.stop(); playNext(); }, 300);
+      }
+      playNext();
+      return () => { try { ctx.close(); } catch {} };
+    }
+  }, [alarmConfig]);
+  return null;
+}
+
+function buildOccurrencesMap(tasks){
+  const map = {};
+  const from = dayjs().subtract(60,'day');
+  const to = dayjs().add(60,'day');
+  tasks.forEach(task => {
+    expandTaskOccurrences(task, from, to).forEach(key => {
+      map[key] = map[key] || [];
+      map[key].push({ key, task });
+    });
+  });
+  return map;
+}
+
+function expandTaskOccurrences(task, from, to){
+  const baseDate = dayjs(task.date);
+  const keys = [];
+  if (task.recurrence === 'none') {
+    const k = baseDate.format('YYYY-MM-DD');
+    if (baseDate.isSameOrAfter(from, 'day') && baseDate.isSameOrBefore(to, 'day')) keys.push(k);
+    return keys;
+  }
+  let cur = from.startOf('day');
+  while (cur.isSameOrBefore(to, 'day')){
+    const match =
+      task.recurrence === 'daily' ? true :
+      task.recurrence === 'weekly' ? cur.day() === baseDate.day() :
+      task.recurrence === 'monthly' ? cur.date() === baseDate.date() : false;
+    if (match) keys.push(cur.format('YYYY-MM-DD'));
+    cur = cur.add(1,'day');
+  }
+  return keys;
+}
+
+function toggleComplete(task, key, setTasks){
+  setTasks(prev => prev.map(t => {
+    if (t.id !== task.id) return t;
+    const set = new Set([...(t.completedDates||[])]);
+    if (set.has(key)) set.delete(key); else set.add(key);
+    return { ...t, completedDates: Array.from(set) };
+  }));
+}
+
+function categoryColor(task, categories){
+  const c = (categories||[]).find(c => c.key === task.categoryKey);
+  return c?.color || task.color || '#999';
+}
+
+function hexToRgba(hex, alpha){
+  const m = hex.replace('#','');
+  const bigint = parseInt(m.length===3 ? m.split('').map(x=>x+x).join('') : m, 16);
+  const r = (bigint >> 16) & 255;
+  const g = (bigint >> 8) & 255;
+  const b = bigint & 255;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function PaletteDot(){
+  return <span className="inline-block w-4 h-4 rounded-full bg-gradient-to-r from-blue-500 via-purple-500 to-pink-500"/>;
+}
+
